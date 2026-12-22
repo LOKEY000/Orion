@@ -567,6 +567,20 @@ Java_com_orion_emu_widget_XServerView_nativeSetFrameGenPaused(JNIEnv *env, jobje
     renderer.fgPaused = paused;
 }
 
+// In-game recording: the Surface is the input of a MediaCodec video encoder. Blocks until the render thread has done it, so call from a worker thread.
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_orion_emu_widget_XServerView_nativeStartRecording(JNIEnv *env, jobject thiz, jobject surface, jint fps) {
+    ANativeWindow *encoderWindow = ANativeWindow_fromSurface(env, surface);
+    if (!encoderWindow)
+        return JNI_FALSE;
+    return renderer.startRecording(encoderWindow, fps) ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_orion_emu_widget_XServerView_nativeStopRecording(JNIEnv *env, jobject thiz) {
+    renderer.stopRecording();
+}
+
 // Frame generation: on or off, how many frames to show per game frame, and which engine. Safe from any thread.
 extern "C" JNIEXPORT void JNICALL
 Java_com_orion_emu_widget_XServerView_nativeSetFrameGen(JNIEnv *env, jobject thiz, jboolean enabled, jint mode, jint multiplier, jint target, jboolean quality, jint cost, jboolean force) {

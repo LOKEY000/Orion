@@ -27,6 +27,7 @@
 #include "xform.hpp"
 #include "frame_gen.hpp"
 #include "fg_pacing.hpp"
+#include "recorder.hpp"
 
 class EGLRenderer {
     private:
@@ -151,6 +152,10 @@ class EGLRenderer {
         std::atomic<int64_t> lastFrameNs{0};            // when the last frame was drawn: a game that is drawing takes the controls along by itself
         OverlayShader *controlsShader = nullptr;
         void renderControls();                           // the plain or colour-graded program for this frame
+
+        // --- in-game recording (recorder.hpp): the finished picture, without the touch controls, is copied into the video encoder's surface
+        GameRecorder recorder;
+        void captureRecording();                        // render thread: just before the controls are drawn
         int contextMajor = 2;
 
         // --- frame generation (frame_gen.hpp): the scene of each real frame is drawn into a shared buffer, frames between two real ones are
@@ -240,6 +245,9 @@ class EGLRenderer {
         void setControlsBitmap(JNIEnv *jenv, jobject bitmap);
         void stageControls(JNIEnv *jenv, const int *tiles, int tileCount, int left, int top, int right, int bottom);
         void showControls(bool shown);
+        // recording (any thread but the render thread; both wait for the render thread). start takes over the window (a reference), true when recording
+        bool startRecording(ANativeWindow *encoderWindow, int fps);
+        void stopRecording();
         void nudgeControls();                           // draws them now if they changed and no frame has come
         std::atomic_bool controlsWaiting{false};        // rows staged that no frame has shown yet
         void requestRenderer(bool sceneChanged = true);     // false for a pointer move: nothing in the picture changed

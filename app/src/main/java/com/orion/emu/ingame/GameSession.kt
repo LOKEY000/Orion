@@ -104,6 +104,10 @@ interface GameSession {
     fun showKeyboard()
     fun enterPictureInPicture()
 
+    /** In-game video recording (GameRecorder): whether one is going on, and starting or ending it. */
+    val recording: Boolean
+    fun toggleRecording()
+
     /** Asks Wine for its processes; [listener] is called on the UI thread with the whole list. Null stops listening. */
     fun watchProcesses(listener: ProcessListener?)
     fun refreshProcesses()

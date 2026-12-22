@@ -58,6 +58,63 @@ public class PulseAudioComponent extends EnvironmentComponent {
         }
     }
 
+    /** Runs pactl against this PulseAudio; its first line of output, or null when it failed. */
+    private String pactl(String... args) {
+        File dir = new File(context.getFilesDir(), "pulseaudio");
+        java.util.List<String> command = new java.util.ArrayList<>();
+        command.add(new File(dir, "pactl").getAbsolutePath());
+        command.add("--server=unix:" + socketConfig.path);
+        command.addAll(java.util.Arrays.asList(args));
+        ProcessBuilder builder = new ProcessBuilder(command);
+        builder.environment().put("LD_LIBRARY_PATH", new File(dir, "modules") + ":" + dir);
+        builder.environment().put("HOME", dir.getAbsolutePath());
+        builder.redirectErrorStream(true);
+        java.lang.Process process = null;
+        try {
+            process = builder.start();
+            java.io.BufferedReader reader = new java.io.BufferedReader(new java.io.InputStreamReader(process.getInputStream()));
+            String line = reader.readLine();
+            if (!process.waitFor(3, java.util.concurrent.TimeUnit.SECONDS) || process.exitValue() != 0) {
+                Log.w("PulseAudioComponent", "pactl " + String.join(" ", args) + " failed: " + line);
+                return null;
+            }
+            return line == null ? "" : line.trim();
+        } catch (IOException | InterruptedException e) {
+            Log.w("PulseAudioComponent", "pactl " + String.join(" ", args) + ": " + e.getMessage());
+            return null;
+        } finally {
+            if (process != null) process.destroy();
+        }
+    }
+
+    private String tapSinkModule, tapLoopbackModule;
+
+    /**
+     * In-game recording: a copy of everything the game plays, as raw 48 kHz 16-bit stereo, written to the pipe that is returned. Made from the main
+     * sink's monitor, so the game's own sound is not touched. Null when this PulseAudio has no module-pipe-sink or module-loopback.
+     */
+    public synchronized File startRecordingTap() {
+        stopRecordingTap();
+        File pipe = new File(new File(context.getFilesDir(), "pulseaudio"), "recording.pipe");
+        pipe.delete();      // PulseAudio cannot make a pipe that exists
+        String sink = pactl("load-module", "module-pipe-sink", "file=" + pipe.getAbsolutePath(), "sink_name=OrionRec", "format=s16le", "rate=48000", "channels=2");
+        if (sink == null || !sink.matches("\\d+")) return null;
+        tapSinkModule = sink;
+        String loopback = pactl("load-module", "module-loopback", "source=OboeSink.monitor", "sink=OrionRec", "latency_msec=30");
+        if (loopback == null || !loopback.matches("\\d+")) {
+            stopRecordingTap();
+            return null;
+        }
+        tapLoopbackModule = loopback;
+        return pipe;
+    }
+
+    public synchronized void stopRecordingTap() {
+        if (tapLoopbackModule != null) pactl("unload-module", tapLoopbackModule);
+        if (tapSinkModule != null) pactl("unload-module", tapSinkModule);
+        tapLoopbackModule = tapSinkModule = null;
+    }
+
     @Override
     public void start() {
         synchronized (lock) {

@@ -102,6 +102,7 @@ import com.orion.emu.ingame.PowerGoal;
 import com.orion.emu.widget.ControlsOverlay;
 import com.orion.emu.widget.InputControlsView;
 import com.orion.emu.widget.TouchpadView;
+import com.orion.emu.widget.GameRecorder;
 import com.orion.emu.widget.XServerView;
 import com.orion.emu.winhandler.MouseEventFlags;
 import com.orion.emu.winhandler.WinHandler;
@@ -146,6 +147,8 @@ import cn.sherlock.com.sun.media.sound.SF2Soundbank;
 
 public class XServerDisplayActivity extends AppCompatActivity implements GameSession {
     private XServerView xServerView;
+    private GameRecorder gameRecorder;                  // in-game video recording, made when first used
+    private PulseAudioComponent pulseAudioComponent;    // what the recording takes the game's sound from; null with ALSA
     private InputControlsView inputControlsView;
     private TouchpadView touchpadView;
     private XEnvironment environment;
@@ -916,6 +919,7 @@ public class XServerDisplayActivity extends AppCompatActivity implements GameSes
         // Check if we are entering Picture-in-Picture mode
         if (!isInPictureInPictureMode()) {
             // Only pause environment and xServerView if not in PiP mode; the view first (Pipetto 8ff802e9)
+            if (gameRecorder != null) gameRecorder.stop(null);      // the screen is going away: the recording ends here
             xServerView.onPause();
 
             if (environment != null) {
@@ -1096,6 +1100,7 @@ public class XServerDisplayActivity extends AppCompatActivity implements GameSes
         if (powerGoal != null) powerGoal.stop();
         unregisterStorageWatch();
         if (performanceBooster != null) performanceBooster.stop();
+        if (gameRecorder != null) gameRecorder.stop(null);
         super.onDestroy();
     }
 
@@ -1582,6 +1587,27 @@ public class XServerDisplayActivity extends AppCompatActivity implements GameSes
     }
 
     @Override
+    public boolean getRecording() {
+        return gameRecorder != null && gameRecorder.isRecording();
+    }
+
+    @Override
+    public void toggleRecording() {
+        if (xServerView == null) return;
+        if (gameRecorder == null) gameRecorder = new GameRecorder(this, xServerView, pulseAudioComponent);
+        final GameRecorder recorder = gameRecorder;
+        if (recorder.isRecording()) {
+            recorder.stop(() -> runOnUiThread(() -> showToast(this, "Recording saved to Movies/Orion")));
+        } else {
+            // starting waits for the render thread and runs pactl: not on the UI thread
+            new Thread(() -> {
+                boolean ok = recorder.start(1080, 30, 12_000_000);
+                runOnUiThread(() -> showToast(this, !ok ? "Could not start recording" : recorder.hasAudio() ? "Recording started" : "Recording started (no sound with this audio setup)"));
+            }, "GameRecorder-start").start();
+        }
+    }
+
+    @Override
     public void onPictureInPictureModeChanged(boolean inPictureInPicture, Configuration newConfig) {
         super.onPictureInPictureModeChanged(inPictureInPicture, newConfig);
         layer.getHud().setAlpha(inPictureInPicture ? 0f : 1f);
@@ -1886,6 +1912,7 @@ public class XServerDisplayActivity extends AppCompatActivity implements GameSes
                     micPipe
             );
             environment.addComponent(pulseAudio);
+            pulseAudioComponent = pulseAudio;
             if (micPipe != null) environment.addComponent(new MicrophoneComponent(micPipe, pulseAudio::isRecorded));
         }
 

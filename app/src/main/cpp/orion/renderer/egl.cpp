@@ -2,6 +2,7 @@
 #include "../cpu_map.h"
 
 #include <cstdio>
+#include <future>
 #include <android/bitmap.h>
 
 #define LOG_TAG "EGLRenderer"
@@ -122,6 +123,7 @@ void EGLRenderer::renderingThreadLoop() {
         
         if (stopped) {
             printf("Stopping renderingThread");
+            recorder.stop(display);
             if (display != EGL_NO_DISPLAY && (surface != EGL_NO_SURFACE || context != EGL_NO_CONTEXT)) {
                 eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
                 if (surface != EGL_NO_SURFACE) destroyEGLSurface();
@@ -312,6 +314,7 @@ EGLBoolean EGLRenderer::drawFrame() {
         renderCursor();
     
     drawShader->disable();
+    captureRecording();
     renderControls();
         
     if (!magnifierEnabled && !fullscreen) {
@@ -490,6 +493,7 @@ void EGLRenderer::presentScene(GLuint texture, int sceneWidth, int sceneHeight) 
     if (cursorVisible)
         renderCursor();
     drawShader->disable();
+    captureRecording();
     renderControls();
     if (!magnifierEnabled && !fullscreen)
         glDisable(GL_SCISSOR_TEST);
@@ -1447,6 +1451,7 @@ void EGLRenderer::destroyEGLSurface() {
 }
 
 void EGLRenderer::destroyEGLContext() {
+    recorder.stop(display);
     frameGen.destroy();
     {
         std::lock_guard<std::mutex> lock(controlsLock);
@@ -1739,4 +1744,48 @@ void EGLRenderer::renderControls() {
     if (scissor)
         glEnable(GL_SCISSOR_TEST);
     applySurfaceViewport();
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// In-game recording (recorder.hpp)
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+// Render thread. The picture sits where the display shows it: in the fitted view unless the game is shown fullscreen.
+void EGLRenderer::captureRecording() {
+    if (!recorder.active() || surface == EGL_NO_SURFACE || surfaceWidth <= 0 || surfaceHeight <= 0)
+        return;
+    int x = 0, y = 0, w = surfaceWidth, h = surfaceHeight;
+    if (!fullscreen && viewTransformation.viewWidth > 0 && viewTransformation.viewHeight > 0) {
+        x = std::clamp(viewTransformation.viewOffsetX, 0, surfaceWidth - 1);
+        y = std::clamp(viewTransformation.viewOffsetY, 0, surfaceHeight - 1);
+        w = std::min(viewTransformation.viewWidth, surfaceWidth - x);
+        h = std::min(viewTransformation.viewHeight, surfaceHeight - y);
+    }
+    recorder.capture(display, surface, context, x, y, w, h);
+}
+
+bool EGLRenderer::startRecording(ANativeWindow *encoderWindow, int fps) {
+    auto result = std::make_shared<std::promise<bool>>();
+    std::future<bool> done = result->get_future();
+    queueEvent([this, encoderWindow, fps, result]() {
+        bool ok = false;
+        if (display != EGL_NO_DISPLAY && surface != EGL_NO_SURFACE && context != EGL_NO_CONTEXT && contextMajor >= 3)
+            ok = recorder.start(display, config, encoderWindow, fps);
+        else
+            ANativeWindow_release(encoderWindow);
+        result->set_value(ok);
+    });
+    if (done.wait_for(std::chrono::seconds(3)) != std::future_status::ready)
+        return false;       // the caller stops the recording too, which also undoes a start that comes late
+    return done.get();
+}
+
+void EGLRenderer::stopRecording() {
+    auto result = std::make_shared<std::promise<void>>();
+    std::future<void> done = result->get_future();
+    queueEvent([this, result]() {
+        recorder.stop(display);
+        result->set_value();
+    });
+    done.wait_for(std::chrono::seconds(3));
 }
