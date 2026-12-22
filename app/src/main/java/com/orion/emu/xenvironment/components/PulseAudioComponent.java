@@ -59,6 +59,35 @@ public class PulseAudioComponent extends EnvironmentComponent {
     }
 
     /** Runs pactl against this PulseAudio; its first line of output, or null when it failed. */
+        private volatile String lastTapError = "";
+    private String tapSinkModule, tapLoopbackModule;
+    private java.lang.Process tapProcess;
+
+    public String getLastTapError() {
+        return lastTapError;
+    }
+
+    private static void readStream(InputStream is, StringBuilder sb, char sep) {
+        try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.InputStreamReader(is))) {
+            String line;
+            while ((line = r.readLine()) != null) {
+                if (sb.length() > 0) sb.append(sep);
+                sb.append(line.trim());
+            }
+        } catch (IOException ignored) {
+        }
+    }
+
+    private static String extractModuleId(String out) {
+        if (out == null) return null;
+        for (String line : out.split("\n")) {
+            String t = line.trim();
+            if (t.matches("\\d+")) return t;
+        }
+        return null;
+    }
+
+    /** Runs pactl against this PulseAudio; returns stdout on exit 0, or null on failure (keeping stderr separate). */
     private String pactl(String... args) {
         File dir = new File(context.getFilesDir(), "pulseaudio");
         java.util.List<String> command = new java.util.ArrayList<>();
@@ -68,40 +97,60 @@ public class PulseAudioComponent extends EnvironmentComponent {
         ProcessBuilder builder = new ProcessBuilder(command);
         builder.environment().put("LD_LIBRARY_PATH", new File(dir, "modules") + ":" + dir);
         builder.environment().put("HOME", dir.getAbsolutePath());
-        builder.redirectErrorStream(true);
+        builder.environment().put("TMPDIR", context.getCacheDir().getAbsolutePath());
+        builder.redirectErrorStream(false);
         java.lang.Process process = null;
         try {
             process = builder.start();
-            java.io.BufferedReader reader = new java.io.BufferedReader(new java.io.InputStreamReader(process.getInputStream()));
-            String line = reader.readLine();
-            if (!process.waitFor(3, java.util.concurrent.TimeUnit.SECONDS) || process.exitValue() != 0) {
-                Log.w("PulseAudioComponent", "pactl " + String.join(" ", args) + " failed: " + line);
+            final java.lang.Process proc = process;
+            final StringBuilder out = new StringBuilder();
+            final StringBuilder err = new StringBuilder();
+            Thread outThread = new Thread(() -> readStream(proc.getInputStream(), out, '\n'));
+            Thread errThread = new Thread(() -> readStream(proc.getErrorStream(), err, ' '));
+            outThread.start();
+            errThread.start();
+            boolean finished = proc.waitFor(3, java.util.concurrent.TimeUnit.SECONDS);
+            if (!finished) proc.destroyForcibly();
+            outThread.join(500);
+            errThread.join(500);
+            if (!finished || proc.exitValue() != 0) {
+                lastTapError = "pactl " + String.join(" ", args) + " (exit=" + (finished ? proc.exitValue() : "timeout") + "): " + err + " " + out;
+                Log.w("PulseAudioComponent", lastTapError);
                 return null;
             }
-            return line == null ? "" : line.trim();
+            return out.toString().trim();
         } catch (IOException | InterruptedException e) {
-            Log.w("PulseAudioComponent", "pactl " + String.join(" ", args) + ": " + e.getMessage());
+            lastTapError = "pactl " + String.join(" ", args) + ": " + e.getMessage();
+            Log.w("PulseAudioComponent", lastTapError);
             return null;
         } finally {
             if (process != null) process.destroy();
         }
     }
 
-    private String tapSinkModule, tapLoopbackModule;
+    private String findMonitorSource() {
+        String sources = pactl("list", "short", "sources");
+        if (sources != null) {
+            for (String row : sources.split("\n")) {
+                String[] cols = row.trim().split("\\s+");
+                if (cols.length >= 2 && cols[1].endsWith(".monitor") && !cols[1].startsWith("OrionRec")) {
+                    return cols[1];
+                }
+            }
+        }
+        return "OboeSink.monitor";
+    }
 
-    /**
-     * In-game recording: a copy of everything the game plays, as raw 48 kHz 16-bit stereo, written to the pipe that is returned. Made from the main
-     * sink's monitor, so the game's own sound is not touched. Null when this PulseAudio has no module-pipe-sink or module-loopback.
-     */
+    /** Kept for compatibility; GameRecorder uses openRecordingTap(). */
     public synchronized File startRecordingTap() {
         stopRecordingTap();
         File pipe = new File(new File(context.getFilesDir(), "pulseaudio"), "recording.pipe");
-        pipe.delete();      // PulseAudio cannot make a pipe that exists
-        String sink = pactl("load-module", "module-pipe-sink", "file=" + pipe.getAbsolutePath(), "sink_name=OrionRec", "format=s16le", "rate=48000", "channels=2");
-        if (sink == null || !sink.matches("\\d+")) return null;
+        pipe.delete();
+        String sink = extractModuleId(pactl("load-module", "module-pipe-sink", "file=" + pipe.getAbsolutePath(), "sink_name=OrionRec", "format=s16le", "rate=48000", "channels=2"));
+        if (sink == null) return null;
         tapSinkModule = sink;
-        String loopback = pactl("load-module", "module-loopback", "source=OboeSink.monitor", "sink=OrionRec", "latency_msec=30");
-        if (loopback == null || !loopback.matches("\\d+")) {
+        String loopback = extractModuleId(pactl("load-module", "module-loopback", "source=" + findMonitorSource(), "sink=OrionRec", "latency_msec=30"));
+        if (loopback == null) {
             stopRecordingTap();
             return null;
         }
@@ -109,7 +158,94 @@ public class PulseAudioComponent extends EnvironmentComponent {
         return pipe;
     }
 
+    /** Opens a raw 48 kHz 16-bit stereo PCM stream of game audio via pipe-sink+loopback, or pacat/parec fallback. */
+    public synchronized InputStream openRecordingTap() {
+        stopRecordingTap();
+        lastTapError = "";
+        File dir = new File(context.getFilesDir(), "pulseaudio");
+        File modDir = new File(dir, "modules");
+        String monitor = findMonitorSource();
+        StringBuilder diag = new StringBuilder();
+        diag.append("monitor=").append(monitor);
+
+        // Attempt 1: module-pipe-sink + module-loopback
+        File pipe = new File(dir, "recording.pipe");
+        pipe.delete();
+        String sink = extractModuleId(pactl("load-module", "module-pipe-sink", "file=" + pipe.getAbsolutePath(), "sink_name=OrionRec", "format=s16le", "rate=48000", "channels=2"));
+        if (sink != null) {
+            tapSinkModule = sink;
+            String loopback = extractModuleId(pactl("load-module", "module-loopback", "source=" + monitor, "sink=OrionRec", "latency_msec=30"));
+            if (loopback != null) {
+                tapLoopbackModule = loopback;
+                try {
+                    return new java.io.FileInputStream(pipe);
+                } catch (IOException e) {
+                    diag.append("\npipe open err: ").append(e.getMessage());
+                    stopRecordingTap();
+                }
+            } else {
+                diag.append("\nloopback err: ").append(lastTapError);
+                stopRecordingTap();
+            }
+        } else {
+            diag.append("\npipe-sink err: ").append(lastTapError);
+        }
+
+        // Attempt 2: pacat / parec direct stream (needs no extra PulseAudio modules)
+        File bin = new File(dir, "pacat");
+        boolean isPacat = bin.exists();
+        if (!isPacat) bin = new File(dir, "parec");
+        if (bin.exists()) {
+            try {
+                java.util.List<String> cmd = new java.util.ArrayList<>();
+                cmd.add(bin.getAbsolutePath());
+                if (isPacat) cmd.add("--record");
+                cmd.add("--server=unix:" + socketConfig.path);
+                cmd.add("--device=" + monitor);
+                cmd.add("--raw");
+                cmd.add("--format=s16le");
+                cmd.add("--rate=48000");
+                cmd.add("--channels=2");
+                cmd.add("--latency-msec=30");
+                ProcessBuilder pb = new ProcessBuilder(cmd);
+                pb.environment().put("LD_LIBRARY_PATH", modDir + ":" + dir);
+                pb.environment().put("HOME", dir.getAbsolutePath());
+                pb.environment().put("TMPDIR", context.getCacheDir().getAbsolutePath());
+                pb.redirectErrorStream(false);
+                tapProcess = pb.start();
+                final java.lang.Process proc = tapProcess;
+                final StringBuilder err = new StringBuilder();
+                Thread errThread = new Thread(() -> readStream(proc.getErrorStream(), err, ' '), "PulseAudio-tapErr");
+                errThread.setDaemon(true);
+                errThread.start();
+                Thread.sleep(150);
+                if (proc.isAlive()) {
+                    return proc.getInputStream();
+                }
+                errThread.join(300);
+                diag.append("\n").append(bin.getName()).append(" exit=").append(proc.exitValue()).append(": ").append(err);
+                tapProcess = null;
+            } catch (Exception e) {
+                diag.append("\n").append(bin.getName()).append(" ex: ").append(e.getMessage());
+                if (tapProcess != null) tapProcess.destroy();
+                tapProcess = null;
+            }
+        } else {
+            diag.append("\npacat/parec: not found");
+        }
+
+        diag.append("\ndir=").append(java.util.Arrays.toString(dir.list()));
+        diag.append("\nmods=").append(java.util.Arrays.toString(modDir.list()));
+        lastTapError = diag.toString();
+        Log.w("PulseAudioComponent", lastTapError);
+        return null;
+    }
+
     public synchronized void stopRecordingTap() {
+        if (tapProcess != null) {
+            tapProcess.destroy();
+            tapProcess = null;
+        }
         if (tapLoopbackModule != null) pactl("unload-module", tapLoopbackModule);
         if (tapSinkModule != null) pactl("unload-module", tapSinkModule);
         tapLoopbackModule = tapSinkModule = null;
