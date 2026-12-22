@@ -113,11 +113,11 @@ android {
         // Where the signed list of downloads is (addresses separated by commas, tried in turn), which public keys may sign
         // it ("name=base64;name2=base64"), and which channel to follow. For testing they come from local.properties
         // (orionManifestUrls, orionManifestKeys, orionManifestChannel) or the environment; a release has its own, built in.
-        buildConfigField "String", "MANIFEST_URLS", "\"${System.getenv("ORION_MANIFEST_URLS") ?: localProps.getProperty("orionManifestUrls", "")}\""
-        buildConfigField "String", "MANIFEST_KEYS", "\"${System.getenv("ORION_MANIFEST_KEYS") ?: localProps.getProperty("orionManifestKeys", "")}\""
+        buildConfigField "String", "MANIFEST_URLS", "\"${System.getenv("ORION_MANIFEST_URLS") ?: localProps.getProperty("orionManifestUrls", "https://raw.githubusercontent.com/GunaCharanTeja/Orion-Packs/main/manifest/beta.json,https://github.com/GunaCharanTeja/Orion-Packs/releases/download/packs-22/beta.json")}\""
+        buildConfigField "String", "MANIFEST_KEYS", "\"${System.getenv("ORION_MANIFEST_KEYS") ?: localProps.getProperty("orionManifestKeys", "beta=MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEB01c+Pbs1oUSpJNU5wE1UqHV+HEzl8K/aWWZJ/P8DCVrTM1Ef4t9FxP7QKO2EjwGB3vyACIYMQTWcWKrMspAvg==;beta2=MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEPP0PJ0YPULXp+48VZxJSJrJFBRlyJa1TVYfkk8wg+QPBkR5oJy8164FvNaDhtXEdUr0v6aAo+TMTlyWWRCk3FA==")}\""
         // where crash reports go once the player has agreed; empty means this build has no such option
         buildConfigField "String", "REPORT_URL", "\"${System.getenv("ORION_REPORT_URL") ?: localProps.getProperty("orionReportUrl", "")}\""
-        buildConfigField "String", "MANIFEST_CHANNEL", "\"${System.getenv("ORION_MANIFEST_CHANNEL") ?: localProps.getProperty("orionManifestChannel", "stable")}\""
+        buildConfigField "String", "MANIFEST_CHANNEL", "\"${System.getenv("ORION_MANIFEST_CHANNEL") ?: localProps.getProperty("orionManifestChannel", "beta")}\""
     }
     testOptions { unitTests.returnDefaultValues = true }
 
