@@ -1594,18 +1594,31 @@ public class XServerDisplayActivity extends AppCompatActivity implements GameSes
     @Override
     public void toggleRecording() {
         if (xServerView == null) return;
-        if (gameRecorder == null) gameRecorder = new GameRecorder(this, xServerView, pulseAudioComponent);
-        final GameRecorder recorder = gameRecorder;
-        if (recorder.isRecording()) {
-            recorder.stop(() -> runOnUiThread(() -> showToast(this, "Recording saved to Movies/Orion")));
-        } else {
-            // starting waits for the render thread and runs pactl: not on the UI thread
-            new Thread(() -> {
-                boolean ok = recorder.start(1080, 30, 12_000_000);
-                runOnUiThread(() -> showToast(this, !ok ? "Could not start recording" : recorder.hasAudio() ? "Recording started" : "Recording started (no sound with this audio setup)"));
-            }, "GameRecorder-start").start();
-        }
-    }
+            if (gameRecorder == null) gameRecorder = new GameRecorder(this, xServerView, pulseAudioComponent);
+                final GameRecorder recorder = gameRecorder;
+                    if (recorder.isRecording()) {
+                        recorder.stop(() -> runOnUiThread(() -> showToast(this, "Recording saved to Movies/Orion")));
+                        } else {
+                     // starting waits for the render thread and runs pactl: not on the UI thread
+                            new Thread(() -> {
+                                boolean ok = recorder.start(1080, 30, 12_000_000);
+                                    runOnUiThread(() -> {
+                                        if (!ok) {
+                                            showToast(this, "Could not start recording");
+                                                                                                                                                                                        } else if (recorder.hasAudio()) {
+                                                                                                                                                                                                                showToast(this, "Recording started");
+                                                                                                                                                                                                                                    } else if (!isFinishing() && !isDestroyed()) {
+                                                                                                                                                                                                                                                            new androidx.appcompat.app.AlertDialog.Builder(this)
+                                                                                                                                                                                                                                                                                            .setTitle("Recording started (no sound)")
+                                                                                                                                                                                                                                                                                                                            .setMessage("audioDriver=" + audioDriver + "\n" + recorder.getAudioError())
+                                                                                                                                                                                                                                                                                                                                                            .setPositiveButton("OK", null)
+                                                                                                                                                                                                                                                                                                                                                                                            .show();
+                                                                                                                                                                                                                                                                                                                                                                                                                }
+                                                                                                                                                                                                                                                                                                                                                                                                                                });
+                                                                                                                                                                                                                                                                                                                                                                                                                                            }, "GameRecorder-start").start();
+                                                                                                                                                                                                                                                                                                                                                                                                                                                    }
+                                                                                                                                                                                                                                                                                                                                                                                                                                                        }
+
 
     @Override
     public void onPictureInPictureModeChanged(boolean inPictureInPicture, Configuration newConfig) {

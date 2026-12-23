@@ -19,8 +19,8 @@ import android.view.Surface;
 import com.orion.emu.xenvironment.components.PulseAudioComponent;
 
 import java.io.File;
-import java.io.FileInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
@@ -31,8 +31,8 @@ import java.util.Locale;
 /**
  * In-game recording with almost no cost to the game. Video: the renderer (native, recorder.hpp) copies each finished frame into the input
  * Surface of the phone's hardware H.264 encoder (no MediaProjection, no permission popup, no overlay buttons in the video). Sound: PulseAudio
- * copies what the game plays into a pipe (PulseAudioComponent.startRecordingTap), which is encoded to AAC here. Without PulseAudio, or when
- * its pack lacks the two modules the copy needs, the video is silent.
+ * copies what the game plays into a stream (PulseAudioComponent.openRecordingTap), which is encoded to AAC here. Without PulseAudio, or when
+ * its pack lacks the modules/tools needed, the video is silent.
  *
  * start() and stop() wait for the render thread and run pactl: call them off the UI thread. Stop the recording when the activity pauses.
  */
@@ -53,7 +53,8 @@ public class GameRecorder {
     private Uri uri;
     private File file;
     private Surface inputSurface;
-    private FileInputStream audioIn;
+    private InputStream audioIn;
+    private volatile String audioError = "";
     private Thread drainThread, audioThread;
     private volatile boolean recording, starting, audioRunning;
     private volatile boolean hasAudio;
@@ -89,6 +90,10 @@ public class GameRecorder {
     /** Whether the recording being made has sound. */
     public boolean hasAudio() {
         return hasAudio;
+    }
+
+    public String getAudioError() {
+        return audioError;
     }
 
     /** @return false when the recording could not begin (no suitable encoder, or the renderer is not ready). */
@@ -196,12 +201,16 @@ public class GameRecorder {
     // ---- sound
 
     private boolean startAudio() {
-        if (pulse == null)
+        audioError = "";
+        if (pulse == null) {
+            audioError = "PulseAudio is not active (container/shortcut is using ALSA).";
             return false;
+        }
         try {
-            File pipe = pulse.startRecordingTap();
-            if (pipe == null) {
-                Log.w(TAG, "PulseAudio cannot copy the game's sound here (module-pipe-sink / module-loopback missing?): silent video");
+            InputStream in = pulse.openRecordingTap();
+            if (in == null) {
+                audioError = pulse.getLastTapError();
+                Log.w(TAG, "PulseAudio tap failed: " + audioError);
                 return false;
             }
             MediaFormat format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, SAMPLE_RATE, 2);
@@ -211,12 +220,13 @@ public class GameRecorder {
             audioEncoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC);
             audioEncoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
             audioEncoder.start();
-            audioIn = new FileInputStream(pipe);
+            audioIn = in;
             audioRunning = true;
             audioThread = new Thread(this::feedAudio, "GameRecorder-audio");
             audioThread.start();
             return true;
         } catch (Exception e) {
+            audioError = "Audio encoder error: " + e;
             Log.w(TAG, "sound recording not started: " + e);
             stopAudio();
             return false;
