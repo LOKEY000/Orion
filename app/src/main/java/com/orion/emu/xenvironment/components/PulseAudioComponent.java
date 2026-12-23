@@ -58,8 +58,8 @@ public class PulseAudioComponent extends EnvironmentComponent {
         }
     }
 
-    /** Runs pactl against this PulseAudio; its first line of output, or null when it failed. */
-        private volatile String lastTapError = "";
+   
+    private volatile String lastTapError = "";
     private String tapSinkModule, tapLoopbackModule;
     private java.lang.Process tapProcess;
 
@@ -250,6 +250,10 @@ public class PulseAudioComponent extends EnvironmentComponent {
         if (tapSinkModule != null) pactl("unload-module", tapSinkModule);
         tapLoopbackModule = tapSinkModule = null;
     }
+    
+    
+
+    
 
     @Override
     public void start() {
