@@ -44,6 +44,7 @@ add_library(orion SHARED
         orion/renderer/frame_gen.cpp
         orion/vulkan.c
         orion/renderer/egl.cpp
+        orion/pulse_tap.cpp
         orion/renderer/renderer_jni.cpp
         orion/renderer/shader.cpp
         orion/renderer/window.cpp

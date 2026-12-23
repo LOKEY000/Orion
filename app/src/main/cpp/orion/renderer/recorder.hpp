@@ -4,7 +4,7 @@
 #include <android/log.h>
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
-#include <GLES2/gl2.h>
+#include <GLES3/gl3.h>
 
 #include <algorithm>
 #include <chrono>
@@ -14,9 +14,13 @@
 #define EGL_RECORDABLE_ANDROID 0x3142
 #endif
 
-// In-game video recording. The picture that is already on its way to the screen is copied, once per recorded frame, into the input surface of
-// the phone's hardware video encoder (MediaCodec): one GPU copy and nothing else, so the cost is a fraction of a system screen recorder.
-// The copy is taken just before the touch controls are drawn, so the video holds the game (and its cursor) and no on-screen buttons.
+// In-game video recording. The picture that is on its way to the screen is copied into the input surface of the phone's hardware video
+// encoder (MediaCodec). The copy is taken just before the touch controls are drawn, so the video holds the game and its cursor and no buttons.
+//
+// Two steps, so that the screen's surface is never left in the middle of a frame (on Mali that blacks the screen out):
+//   capture(): the screen's surface is still current. The picture is copied (scaled) into a small off-screen buffer of the context.
+//   flush():   after the screen's frame has been swapped. The encoder's surface is made current, the buffer is copied into it, and the screen's
+//              surface is made current again. Nothing of the screen's frame is touched by this.
 //
 // Everything here runs on the render thread, the only one that owns the EGL context.
 class GameRecorder {
@@ -70,11 +74,21 @@ class GameRecorder {
             slack = std::min(std::chrono::nanoseconds(4000000LL), step / 4);
             next = std::chrono::steady_clock::now();
             swapIntervalSet = false;
+            pending = false;
             __android_log_print(ANDROID_LOG_INFO, "Recorder", "recording %dx%d at up to %d fps", width, height, fps);
             return true;
         }
 
         void stop(EGLDisplay display) {
+            pending = false;
+            if (stagingFbo != 0 || stagingRbo != 0) {
+                if (eglGetCurrentContext() != EGL_NO_CONTEXT) {     // the names die with the context anyway
+                    if (stagingFbo) glDeleteFramebuffers(1, &stagingFbo);
+                    if (stagingRbo) glDeleteRenderbuffers(1, &stagingRbo);
+                }
+                stagingFbo = stagingRbo = 0;
+                stagingW = stagingH = 0;
+            }
             if (surface != EGL_NO_SURFACE && display != EGL_NO_DISPLAY)
                 eglDestroySurface(display, surface);
             surface = EGL_NO_SURFACE;
@@ -82,27 +96,52 @@ class GameRecorder {
             window = nullptr;
         }
 
-        // Call with the screen's surface current, after the picture is drawn and before the touch controls are. (srcX, srcY, srcW, srcH) is where the
-        // picture is on the screen's surface, in pixels from its bottom left corner.
-        void capture(EGLDisplay display, EGLSurface shown, EGLContext context, int srcX, int srcY, int srcW, int srcH) {
+        // Step 1. Call with the screen's surface current, after the picture is drawn and before the touch controls are. (srcX, srcY, srcW, srcH) is
+        // where the picture is on the screen's surface, in pixels from its bottom left corner.
+        void capture(int srcX, int srcY, int srcW, int srcH) {
+            pending = false;
             if (surface == EGL_NO_SURFACE || srcW <= 0 || srcH <= 0 || width <= 0 || height <= 0)
                 return;
             auto now = std::chrono::steady_clock::now();
             if (now + slack < next)
                 return;                                     // not yet: the screen may run faster than the video
-            next += step;
-            if (next < now)
-                next = now + step;                          // fell behind (a stall): carry on from now, do not catch up in a burst
 
             // the picture is fitted into the video's frame with its own proportions; any room left over is black
             const double scale = std::min((double) width / srcW, (double) height / srcH);
-            const int dstW = std::max(1, (int) (srcW * scale + 0.5));
-            const int dstH = std::max(1, (int) (srcH * scale + 0.5));
-            const int dstX = (width - dstW) / 2;
-            const int dstY = (height - dstH) / 2;
+            dstW = std::max(1, (int) (srcW * scale + 0.5));
+            dstH = std::max(1, (int) (srcH * scale + 0.5));
+            dstX = (width - dstW) / 2;
+            dstY = (height - dstH) / 2;
+            if (!ensureStaging(dstW, dstH))
+                return;
 
+            GLint readFbo = 0, drawFbo = 0;
+            glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &readFbo);
+            glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFbo);
             const bool scissor = glIsEnabled(GL_SCISSOR_TEST) == GL_TRUE;
-            if (eglMakeCurrent(display, surface, shown, context) != EGL_TRUE) {
+            if (scissor) glDisable(GL_SCISSOR_TEST);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);      // the screen's surface
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, stagingFbo);
+            blit(srcX, srcY, srcX + srcW, srcY + srcH, 0, 0, dstW, dstH, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint) readFbo);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint) drawFbo);
+            if (scissor) glEnable(GL_SCISSOR_TEST);
+
+            next += step;
+            if (next < now)
+                next = now + step;                          // fell behind (a stall): carry on from now, do not catch up in a burst
+            stamp = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
+            pending = true;
+        }
+
+        // Step 2. Call right after the screen's frame was swapped, with the screen's surface still current.
+        void flush(EGLDisplay display, EGLSurface shown, EGLContext context) {
+            if (!pending)
+                return;
+            pending = false;
+            if (surface == EGL_NO_SURFACE || stagingFbo == 0)
+                return;
+            if (eglMakeCurrent(display, surface, surface, context) != EGL_TRUE) {
                 __android_log_print(ANDROID_LOG_WARN, "Recorder", "could not draw into the encoder surface (EGL error 0x%x); recording stops", eglGetError());
                 eglMakeCurrent(display, shown, shown, context);
                 stop(display);
@@ -112,28 +151,64 @@ class GameRecorder {
                 eglSwapInterval(display, 0);                // never wait for a display refresh on the encoder's surface
                 swapIntervalSet = true;
             }
-            glDisable(GL_SCISSOR_TEST);
+            const bool scissor = glIsEnabled(GL_SCISSOR_TEST) == GL_TRUE;
+            if (scissor) glDisable(GL_SCISSOR_TEST);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);      // the encoder's surface
             if (dstW != width || dstH != height) {
+                GLfloat clear[4];
+                glGetFloatv(GL_COLOR_CLEAR_VALUE, clear);
                 glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
                 glClear(GL_COLOR_BUFFER_BIT);
-                glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+                glClearColor(clear[0], clear[1], clear[2], clear[3]);
             }
-            // read: the screen's surface (the default framebuffer), draw: the encoder's
-            blit(srcX, srcY, srcX + srcW, srcY + srcH, dstX, dstY, dstX + dstW, dstY + dstH, GL_COLOR_BUFFER_BIT, GL_LINEAR);
-            presentationTime(display, surface, (EGLnsecsANDROID) std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count());
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, stagingFbo);
+            blit(0, 0, dstW, dstH, dstX, dstY, dstX + dstW, dstY + dstH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+            presentationTime(display, surface, (EGLnsecsANDROID) stamp);
             eglSwapBuffers(display, surface);
 
             eglMakeCurrent(display, shown, shown, context);
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
             if (scissor) glEnable(GL_SCISSOR_TEST);
         }
 
     private:
         typedef void (*BlitFramebuffer)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum);
-        EGLSurface surface = EGL_NO_SURFACE;
+
+        bool ensureStaging(int w, int h) {
+            if (stagingFbo != 0 && stagingW == w && stagingH == h)
+                return true;
+            if (stagingFbo == 0) glGenFramebuffers(1, &stagingFbo);
+            if (stagingRbo == 0) glGenRenderbuffers(1, &stagingRbo);
+            GLint fbo = 0, rbo = 0;
+            glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fbo);
+            glGetIntegerv(GL_RENDERBUFFER_BINDING, &rbo);
+            glBindRenderbuffer(GL_RENDERBUFFER, stagingRbo);
+            glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, w, h);
+            glBindFramebuffer(GL_FRAMEBUFFER, stagingFbo);
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, stagingRbo);
+            const bool complete = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+            glBindFramebuffer(GL_FRAMEBUFFER, (GLuint) fbo);
+            glBindRenderbuffer(GL_RENDERBUFFER, (GLuint) rbo);
+            if (!complete) {
+                __android_log_print(ANDROID_LOG_WARN, "Recorder", "the recording buffer is not complete; no frame is recorded");
+                stagingW = stagingH = 0;
+                return false;
+            }
+            stagingW = w;
+            stagingH = h;
+            return true;
+        }
+
+        EGLSurface surface = EGL_NO_SURFACE;                // the encoder's
         ANativeWindow *window = nullptr;
         BlitFramebuffer blit = nullptr;
         PFNEGLPRESENTATIONTIMEANDROIDPROC presentationTime = nullptr;
-        EGLint width = 0, height = 0;
+        EGLint width = 0, height = 0;                       // the video frame
+        int dstX = 0, dstY = 0, dstW = 0, dstH = 0;         // where the picture sits in it
+        GLuint stagingFbo = 0, stagingRbo = 0;
+        int stagingW = 0, stagingH = 0;
+        bool pending = false;                               // a frame sits in the staging buffer, waiting for flush()
+        int64_t stamp = 0;
         std::chrono::nanoseconds step{33333333};
         std::chrono::nanoseconds slack{4000000};
         std::chrono::steady_clock::time_point next;

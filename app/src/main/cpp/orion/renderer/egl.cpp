@@ -321,7 +321,9 @@ EGLBoolean EGLRenderer::drawFrame() {
         glDisable(GL_SCISSOR_TEST);
     }
     
-    return eglSwapBuffers(display, surface);
+    EGLBoolean swapped = eglSwapBuffers(display, surface);
+    recorder.flush(display, surface, context);
+    return swapped;
 }
 
 void EGLRenderer::applySurfaceViewport() {
@@ -554,6 +556,7 @@ bool EGLRenderer::drawFrameGenerated(EGLBoolean &result) {
             }
             presentScene(frameGen.realTexture(), sceneWidth, sceneHeight);
             result = eglSwapBuffers(display, surface);
+            recorder.flush(display, surface, context);
             viewportNeedsUpdate = true;
             return true;
         }
@@ -645,6 +648,7 @@ bool EGLRenderer::drawFrameGenerated(EGLBoolean &result) {
         if (timed && presentationTime)
             presentationTime(display, surface, (EGLnsecsANDROID) std::chrono::duration_cast<std::chrono::nanoseconds>(when.time_since_epoch()).count());
         result = eglSwapBuffers(display, surface);
+        recorder.flush(display, surface, context);
         fgShownSince++;
     };
 
@@ -1761,7 +1765,7 @@ void EGLRenderer::captureRecording() {
         w = std::min(viewTransformation.viewWidth, surfaceWidth - x);
         h = std::min(viewTransformation.viewHeight, surfaceHeight - y);
     }
-    recorder.capture(display, surface, context, x, y, w, h);
+    recorder.capture(x, y, w, h);
 }
 
 bool EGLRenderer::startRecording(ANativeWindow *encoderWindow, int fps) {
