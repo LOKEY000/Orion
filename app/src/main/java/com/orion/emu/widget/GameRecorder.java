@@ -3,6 +3,7 @@ package com.orion.emu.widget;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
+import android.graphics.Bitmap;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
 import android.media.MediaCodecList;
@@ -11,11 +12,14 @@ import android.media.MediaMuxer;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.provider.MediaStore;
 import android.util.Log;
 import android.view.Surface;
 
+import com.orion.emu.hud.PerformanceHud;
 import com.orion.emu.xenvironment.components.PulseAudioComponent;
 
 import java.io.File;
@@ -27,14 +31,15 @@ import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
  * In-game recording with almost no cost to the game. Video: the renderer (native, recorder.hpp) copies each finished frame into the input
- * Surface of the phone's hardware H.264 encoder (no MediaProjection, no permission popup, no overlay buttons in the video). Sound: PulseAudio
- * copies what the game plays into a stream (PulseAudioComponent.openRecordingTap), which is encoded to AAC here. Without PulseAudio, or when
- * its pack lacks the modules/tools needed, the video is silent.
+ * Surface of the phone's hardware video encoder (no MediaProjection, no permission popup, no touch buttons in the video). Sound: PulseAudio's
+ * monitor is read by PulseAudioComponent.openRecordingTap and encoded to AAC here; without it the video is silent. The performance display can
+ * be drawn into the video too (see RecordingSettings).
  *
- * start() and stop() wait for the render thread and run pactl: call them off the UI thread. Stop the recording when the activity pauses.
+ * start() and stop() wait for the render thread: call them off the UI thread. Stop the recording when the activity pauses.
  */
 public class GameRecorder {
     private static final String TAG = "GameRecorder";
@@ -46,6 +51,8 @@ public class GameRecorder {
     private final Context context;
     private final XServerView view;
     private final PulseAudioComponent pulse;                    // null: no sound
+    private final PerformanceHud hud;                           // null: no performance display to draw into the video
+    private final Handler main = new Handler(Looper.getMainLooper());
 
     private MediaCodec encoder, audioEncoder;
     private MediaMuxer muxer;
@@ -54,14 +61,19 @@ public class GameRecorder {
     private File file;
     private Surface inputSurface;
     private InputStream audioIn;
-    private volatile String audioError = "";
     private Thread drainThread, audioThread;
-    private volatile boolean recording, starting, audioRunning;
+    private volatile boolean recording, starting, audioRunning, overlayOn;
     private volatile boolean hasAudio;
+    private volatile String audioError = "";
     private long baseUs;
     private int videoTrack = -1, audioTrack = -1;
     private boolean muxerStarted;
     private final List<Pending> pending = new ArrayList<>();
+
+    // pausing: frames stop coming, and what follows is moved back by the time paused, so the file has no gap
+    private volatile boolean paused;
+    private volatile long startUs, pauseStartUs, pausedTotalUs;
+    private final CopyOnWriteArrayList<long[]> pauses = new CopyOnWriteArrayList<>();
 
     private static class Pending {
         final int track;
@@ -77,10 +89,11 @@ public class GameRecorder {
         }
     }
 
-    public GameRecorder(Context context, XServerView view, PulseAudioComponent pulse) {
+    public GameRecorder(Context context, XServerView view, PulseAudioComponent pulse, PerformanceHud hud) {
         this.context = context.getApplicationContext();
         this.view = view;
         this.pulse = pulse;
+        this.hud = hud;
     }
 
     public boolean isRecording() {
@@ -92,12 +105,43 @@ public class GameRecorder {
         return hasAudio;
     }
 
+    /** Why there is no sound; empty when there is, or when sound was switched off in the settings. */
     public String getAudioError() {
         return audioError;
     }
 
+    public boolean isPaused() {
+        return paused;
+    }
+
+    /** Time recorded so far, not counting the time paused. */
+    public long getElapsedMs() {
+        if (!recording)
+            return 0;
+        long now = System.nanoTime() / 1000;
+        long total = now - startUs - pausedTotalUs - (paused ? now - pauseStartUs : 0);
+        return Math.max(0, total / 1000);
+    }
+
+    /** Stops taking frames and sound, or goes on. */
+    public synchronized void setPaused(boolean pause) {
+        if (!recording || pause == paused)
+            return;
+        if (pause) {
+            view.nativeSetRecordingPaused(true);            // no frame is taken after this call returns ...
+            pauseStartUs = System.nanoTime() / 1000;        // ... so every frame taken is stamped before this
+            paused = true;
+        } else {
+            long now = System.nanoTime() / 1000;
+            pauses.add(new long[]{pauseStartUs, now});      // known before the first frame after it can arrive
+            pausedTotalUs += now - pauseStartUs;
+            paused = false;
+            view.nativeSetRecordingPaused(false);
+        }
+    }
+
     /** @return false when the recording could not begin (no suitable encoder, or the renderer is not ready). */
-    public synchronized boolean start(int shortSide, int fps, int bitrate) {
+    public synchronized boolean start(RecordingSettings settings) {
         if (isRecording())
             return true;
         int viewWidth = view.getWidth(), viewHeight = view.getHeight();
@@ -108,10 +152,10 @@ public class GameRecorder {
             // the video has the screen's proportions; the renderer fits the picture into it, with black bars if it ever differs
             int width, height;
             if (viewWidth >= viewHeight) {
-                height = Math.min(shortSide, viewHeight);
+                height = Math.min(settings.getShortSide(), viewHeight);
                 width = Math.round(viewWidth * (float) height / viewHeight);
             } else {
-                width = Math.min(shortSide, viewWidth);
+                width = Math.min(settings.getShortSide(), viewWidth);
                 height = Math.round(viewHeight * (float) width / viewWidth);
             }
             int longSide = Math.max(width, height);
@@ -123,18 +167,14 @@ public class GameRecorder {
             width &= ~1;
             height &= ~1;
 
-            MediaFormat format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height);
-            format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-            format.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
-            format.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
-            format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2);
-            format.setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR);
-            if (Build.VERSION.SDK_INT >= 23)
-                format.setInteger(MediaFormat.KEY_PRIORITY, 0);     // real time: the encoder works as the frames come
-
+            MediaFormat format = videoFormat(settings.getHevc() ? MediaFormat.MIMETYPE_VIDEO_HEVC : MediaFormat.MIMETYPE_VIDEO_AVC, width, height, settings);
             String codecName = new MediaCodecList(MediaCodecList.REGULAR_CODECS).findEncoderForFormat(format);
+            if (codecName == null && settings.getHevc()) {          // no H.265 encoder here: H.264 it is
+                format = videoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height, settings);
+                codecName = new MediaCodecList(MediaCodecList.REGULAR_CODECS).findEncoderForFormat(format);
+            }
             if (codecName == null) {
-                Log.w(TAG, "no H.264 encoder for " + width + "x" + height);
+                Log.w(TAG, "no video encoder for " + width + "x" + height);
                 return false;
             }
             encoder = MediaCodec.createByCodecName(codecName);
@@ -146,19 +186,28 @@ public class GameRecorder {
             videoTrack = audioTrack = -1;
             muxerStarted = false;
             pending.clear();
+            pauses.clear();
+            paused = false;
+            pausedTotalUs = 0;
+            view.nativeSetRecordingPaused(false);
             baseUs = System.nanoTime() / 1000 - BASE_LEAD_US;   // the renderer stamps frames with the same clock
 
-            hasAudio = startAudio();
+            hasAudio = startAudio(settings.getSound());
 
             // hand the encoder's surface to the renderer (blocks until the render thread has it)
-            if (!view.nativeStartRecording(inputSurface, fps)) {
+            if (!view.nativeStartRecording(inputSurface, settings.getFps())) {
                 Log.w(TAG, "the renderer could not start recording");
                 cleanup(true);
                 return false;
             }
+            startUs = System.nanoTime() / 1000;
             drainThread = new Thread(this::drain, "GameRecorder-drain");
             drainThread.start();
             recording = true;
+            if (settings.getHud() && hud != null) {
+                overlayOn = true;
+                main.post(hudTick);
+            }
             return true;
         } catch (Exception e) {
             Log.e(TAG, "start failed", e);
@@ -169,12 +218,32 @@ public class GameRecorder {
         }
     }
 
+    private static MediaFormat videoFormat(String mime, int width, int height, RecordingSettings settings) {
+        MediaFormat format = MediaFormat.createVideoFormat(mime, width, height);
+        format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
+        format.setInteger(MediaFormat.KEY_BIT_RATE, settings.getBitrate());
+        format.setInteger(MediaFormat.KEY_FRAME_RATE, settings.getFps());
+        format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2);
+        format.setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR);
+        if (Build.VERSION.SDK_INT >= 23)
+            format.setInteger(MediaFormat.KEY_PRIORITY, 0);         // real time: the encoder works as the frames come
+        return format;
+    }
+
     /** Ends the recording and saves it. @param done runs on a worker thread when the file is complete (may be null). */
     public synchronized void stop(final Runnable done) {
         if (!recording)
             return;
+        if (paused)
+            setPaused(false);
         recording = false;
+        overlayOn = false;
+        main.removeCallbacks(hudTick);
         new Thread(() -> {
+            try {
+                view.nativeSetRecordingOverlay(null, 0, 0, 0, 0);
+            } catch (Throwable ignored) {
+            }
             view.nativeStopRecording();             // the renderer lets go of the encoder's surface first
             audioRunning = false;
             try {
@@ -198,12 +267,40 @@ public class GameRecorder {
         }, "GameRecorder-stop").start();
     }
 
+    // ---- the performance display, drawn into the video
+
+    private final Runnable hudTick = new Runnable() {
+        @Override
+        public void run() {
+            if (!overlayOn)
+                return;
+            try {
+                PerformanceHud.Snapshot snapshot = paused ? null : hud.snapshot();
+                if (snapshot == null) {
+                    view.nativeSetRecordingOverlay(null, 0, 0, 0, 0);
+                } else {
+                    Bitmap bitmap = snapshot.getBitmap();
+                    ByteBuffer pixels = ByteBuffer.allocateDirect(bitmap.getByteCount());
+                    bitmap.copyPixelsToBuffer(pixels);
+                    pixels.rewind();
+                    view.nativeSetRecordingOverlay(pixels, bitmap.getWidth(), bitmap.getHeight(), snapshot.getLeft(), snapshot.getTop());
+                    bitmap.recycle();
+                }
+            } catch (Throwable e) {
+                Log.w(TAG, "performance display not drawn: " + e);
+            }
+            main.postDelayed(this, 500);
+        }
+    };
+
     // ---- sound
 
-    private boolean startAudio() {
+    private boolean startAudio(boolean wanted) {
         audioError = "";
+        if (!wanted)
+            return false;                           // switched off in the settings: nothing to explain
         if (pulse == null) {
-            audioError = "PulseAudio is not active (container/shortcut is using ALSA).";
+            audioError = "PulseAudio is not active (this container or shortcut uses ALSA).";
             return false;
         }
         try {
@@ -233,9 +330,9 @@ public class GameRecorder {
         }
     }
 
-    /** Reads what PulseAudio copies and gives it to the AAC encoder; silence stands in while nothing comes, so the track never stalls the file. */
+    /** Reads what PulseAudio plays and gives it to the AAC encoder; silence stands in while nothing comes, so the track never stalls the file. */
     private void feedAudio() {
-        final long startUs = System.nanoTime() / 1000;
+        final long startedUs = System.nanoTime() / 1000;
         final byte[] buf = new byte[CHUNK_BYTES];
         long fedFrames = 0;
         try {
@@ -245,7 +342,16 @@ public class GameRecorder {
                     available = audioIn.available();
                 } catch (IOException ignored) {
                 }
-                long dueFrames = (System.nanoTime() / 1000 - startUs) * SAMPLE_RATE / 1_000_000L;
+                if (paused) {                       // what is played meanwhile is not wanted; nothing is fed, so time stands still
+                    while (available > 0) {
+                        int n = audioIn.read(buf, 0, Math.min(available, buf.length));
+                        if (n <= 0) break;
+                        available -= n;
+                    }
+                    Thread.sleep(10);
+                    continue;
+                }
+                long dueFrames = (System.nanoTime() / 1000 - startedUs - pausedTotalUs) * SAMPLE_RATE / 1_000_000L;
                 if (available >= CHUNK_BYTES) {
                     readFully(buf, CHUNK_BYTES);
                 } else if (dueFrames - fedFrames >= 3 * 1024) {      // well behind the clock: what there is, then silence
@@ -257,7 +363,7 @@ public class GameRecorder {
                     Thread.sleep(5);
                     continue;
                 }
-                long ptsUs = startUs + fedFrames * 1_000_000L / SAMPLE_RATE - AUDIO_LEAD_US;
+                long ptsUs = startedUs + fedFrames * 1_000_000L / SAMPLE_RATE - AUDIO_LEAD_US;
                 if (!queueAudio(buf, CHUNK_BYTES, ptsUs, 0))
                     continue;
                 fedFrames += CHUNK_BYTES / 4;
@@ -265,7 +371,7 @@ public class GameRecorder {
         } catch (Exception e) {
             Log.w(TAG, "sound feed ended: " + e);
         }
-        long endPts = startUs + fedFrames * 1_000_000L / SAMPLE_RATE - AUDIO_LEAD_US;
+        long endPts = startedUs + fedFrames * 1_000_000L / SAMPLE_RATE - AUDIO_LEAD_US;
         try {
             queueAudio(buf, 0, endPts, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
         } catch (Exception e) {
@@ -278,7 +384,7 @@ public class GameRecorder {
         while (done < count) {
             int n = audioIn.read(buf, done, count - done);
             if (n < 0)
-                throw new IOException("pipe closed");
+                throw new IOException("sound stream closed");
             done += n;
         }
     }
@@ -324,6 +430,15 @@ public class GameRecorder {
 
     // ---- output
 
+    /** How much of the paused time lies before a video frame stamped [ptsUs]: that much is taken off its time. */
+    private long pausedBefore(long ptsUs) {
+        long total = 0;
+        for (long[] pause : pauses)
+            if (pause[1] <= ptsUs)
+                total += pause[1] - pause[0];
+        return total;
+    }
+
     private void drain() {
         MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
         boolean videoDone = false, audioDone = audioEncoder == null;
@@ -360,7 +475,9 @@ public class GameRecorder {
                 boolean config = (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0;
                 if (!config && info.size > 0 && data != null) {
                     int track = video ? videoTrack : audioTrack;
-                    long pts = Math.max(0, info.presentationTimeUs - baseUs);   // the file starts at 0, not at the phone's uptime
+                    // the file starts at 0, not at the phone's uptime; a video frame also loses the pauses before it (the sound's clock skips them itself)
+                    long pts = info.presentationTimeUs - baseUs - (video ? pausedBefore(info.presentationTimeUs) : 0);
+                    pts = Math.max(0, pts);
                     if (muxerStarted) {
                         writeSample(track, data, info.offset, info.size, pts, info.flags);
                     } else if (pending.size() < 600) {      // the other track's format has not come yet
@@ -419,6 +536,8 @@ public class GameRecorder {
 
     /** @param discard remove the unfinished file (a recording that never started) */
     private void cleanup(boolean discard) {
+        overlayOn = false;
+        main.removeCallbacks(hudTick);
         if (discard) {
             try {
                 view.nativeStopRecording();         // also undoes a start that came late
@@ -478,6 +597,7 @@ public class GameRecorder {
         }
         muxerStarted = false;
         hasAudio = false;
+        paused = false;
         pending.clear();
     }
 }

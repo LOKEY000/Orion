@@ -6,6 +6,9 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Spacer
+import com.orion.emu.widget.RecordingSettings
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.calculateEndPadding
@@ -58,6 +61,26 @@ private fun Kept(key: String, otherwise: Boolean, title: String, icon: androidx.
         preferences.edit().putBoolean(key, value).apply()
     }
     SettingRow(title, detail = detail, icon = icon, onClick = { set(!on) }, trailing = { Toggle(on) { set(it) } })
+}
+
+/** A choice of Orion's own, kept the moment it is made: the [options] in a row, the one picked stored under [key]. */
+@Composable
+private fun Chosen(key: String, usual: Int, title: String, icon: androidx.compose.ui.graphics.vector.ImageVector, options: List<String>) {
+    val context = LocalContext.current
+    val preferences = remember { PreferenceManager.getDefaultSharedPreferences(context) }
+    var selected by remember { mutableIntStateOf(preferences.getInt(key, usual).coerceIn(0, options.size - 1)) }
+    Column(Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconTile(icon)
+            Spacer(Modifier.width(12.dp))
+            Text(title, color = Ink, style = MaterialTheme.typography.bodyLarge)
+        }
+        Spacer(Modifier.height(10.dp))
+        Segmented(options, selected, Modifier.fillMaxWidth()) {
+            selected = it
+            preferences.edit().putInt(key, it).apply()
+        }
+    }
 }
 
 /** What holds for Orion as a whole, whatever the game or container. */
@@ -126,6 +149,17 @@ fun PreferencesScreen(model: LibraryViewModel, host: Host) {
                         onClick = { sounds = !sounds; Feel.setSounds(context, sounds) },
                         trailing = { Toggle(sounds) { sounds = it; Feel.setSounds(context, it) } },
                     )
+                }
+            }
+            item {
+                SettingsGroup("Recording", wide) {
+                    Chosen(RecordingSettings.SIDE, RecordingSettings.USUAL_SIDE, "Resolution", Icons.Film, listOf("540p", "720p", "1080p"))
+                    Chosen(RecordingSettings.FRAME_RATE, RecordingSettings.USUAL_FPS, "Frames a second", Icons.Gauge, listOf("24", "30", "60"))
+                    Chosen(RecordingSettings.QUALITY, RecordingSettings.USUAL_RATE, "Quality", Icons.Speed, listOf("Low", "Standard", "High"))
+                    Chosen(RecordingSettings.CODEC, 0, "Video format", Icons.Sliders, listOf("H.264", "H.265 (smaller files)"))
+                    Kept(RecordingSettings.SOUND, true, "Record the game's sound", Icons.Speaker, "Works with Orion's usual sound (PulseAudio)")
+                    Kept(RecordingSettings.HUD, false, "Performance display in recordings", Icons.Gauge, "Draws the frame rate and other readings into the video")
+                    Kept(RecordingSettings.BADGE, true, "Recording timer", Icons.Record, "A small clock you can move; tap it for pause, screenshot and stop")
                 }
             }
             item {

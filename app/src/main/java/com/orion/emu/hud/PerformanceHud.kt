@@ -300,6 +300,25 @@ class PerformanceHud(context: Context) : View(context) {
         }
     }
 
+    /** The display as it looks now, for a recording: its picture on black, and where its top left corner lies on the view. */
+    class Snapshot(val bitmap: android.graphics.Bitmap, val left: Int, val top: Int)
+
+    /** Null when it is not shown. Call on the UI thread. */
+    fun snapshot(): Snapshot? {
+        if (style == Style.OFF || covered.isEmpty || width <= 0 || height <= 0) return null
+        val left = kotlin.math.floor(covered.left).toInt().coerceAtLeast(0)
+        val top = kotlin.math.floor(covered.top).toInt().coerceAtLeast(0)
+        val right = kotlin.math.ceil(covered.right).toInt().coerceAtMost(width)
+        val bottom = kotlin.math.ceil(covered.bottom).toInt().coerceAtMost(height)
+        if (right <= left || bottom <= top) return null
+        val bitmap = android.graphics.Bitmap.createBitmap(right - left, bottom - top, android.graphics.Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        canvas.drawColor(0xFF000000.toInt())
+        canvas.translate(-left.toFloat(), -top.toFloat())
+        draw(canvas)
+        return Snapshot(bitmap, left, top)
+    }
+
     private fun insets() = if (android.os.Build.VERSION.SDK_INT >= 30) rootWindowInsets?.getInsets(WindowInsets.Type.displayCutout()) else null
 
     private fun place(width: Float, height: Float) {

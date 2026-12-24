@@ -103,6 +103,9 @@ import com.orion.emu.widget.ControlsOverlay;
 import com.orion.emu.widget.InputControlsView;
 import com.orion.emu.widget.TouchpadView;
 import com.orion.emu.widget.GameRecorder;
+import com.orion.emu.widget.Screenshot;
+import com.orion.emu.widget.RecordingSettings;
+import com.orion.emu.ingame.RecordingBadge;
 import com.orion.emu.widget.XServerView;
 import com.orion.emu.winhandler.MouseEventFlags;
 import com.orion.emu.winhandler.WinHandler;
@@ -147,6 +150,7 @@ import cn.sherlock.com.sun.media.sound.SF2Soundbank;
 
 public class XServerDisplayActivity extends AppCompatActivity implements GameSession {
     private XServerView xServerView;
+    private RecordingBadge recordingBadge;          // the recording clock over the game
     private GameRecorder gameRecorder;                  // in-game video recording, made when first used
     private PulseAudioComponent pulseAudioComponent;    // what the recording takes the game's sound from; null with ALSA
     private InputControlsView inputControlsView;
@@ -920,6 +924,7 @@ public class XServerDisplayActivity extends AppCompatActivity implements GameSes
         if (!isInPictureInPictureMode()) {
             // Only pause environment and xServerView if not in PiP mode; the view first (Pipetto 8ff802e9)
             if (gameRecorder != null) gameRecorder.stop(null);      // the screen is going away: the recording ends here
+            if (recordingBadge != null) recordingBadge.refresh();
             xServerView.onPause();
 
             if (environment != null) {
@@ -1594,36 +1599,68 @@ public class XServerDisplayActivity extends AppCompatActivity implements GameSes
     @Override
     public void toggleRecording() {
         if (xServerView == null) return;
-            if (gameRecorder == null) gameRecorder = new GameRecorder(this, xServerView, pulseAudioComponent);
-                final GameRecorder recorder = gameRecorder;
-                    if (recorder.isRecording()) {
-                        recorder.stop(() -> runOnUiThread(() -> showToast(this, "Recording saved to Movies/Orion")));
-                        } else {
-                     // starting waits for the render thread and runs pactl: not on the UI thread
-                            new Thread(() -> {
-                                boolean ok = recorder.start(1080, 30, 12_000_000);
-                                    runOnUiThread(() -> {
-                                        if (!ok) {
-                                            showToast(this, "Could not start recording");
-                                                                                                                                                                                        } else if (recorder.hasAudio()) {
-                                                                                                                                                                                                                showToast(this, "Recording started");
-                                                                                                                                                                                                                                    } else if (!isFinishing() && !isDestroyed()) {
-                                                                                                                                                                                                                                                            new androidx.appcompat.app.AlertDialog.Builder(this)
-                                                                                                                                                                                                                                                                                            .setTitle("Recording started (no sound)")
-                                                                                                                                                                                                                                                                                                                            .setMessage("audioDriver=" + audioDriver + "\n" + recorder.getAudioError())
-                                                                                                                                                                                                                                                                                                                                                            .setPositiveButton("OK", null)
-                                                                                                                                                                                                                                                                                                                                                                                            .show();
-                                                                                                                                                                                                                                                                                                                                                                                                                }
-                                                                                                                                                                                                                                                                                                                                                                                                                                });
-                                                                                                                                                                                                                                                                                                                                                                                                                                            }, "GameRecorder-start").start();
-                                                                                                                                                                                                                                                                                                                                                                                                                                                    }
-                                                                                                                                                                                                                                                                                                                                                                                                                                                        }
+        if (gameRecorder == null) gameRecorder = new GameRecorder(this, xServerView, pulseAudioComponent, layer.getHud());
+        final GameRecorder recorder = gameRecorder;
+        if (recorder.isRecording()) {
+            recorder.stop(() -> runOnUiThread(() -> showToast(this, "Recording saved to Movies/Orion")));
+            if (recordingBadge != null) recordingBadge.refresh();
+        } else {
+            final RecordingSettings settings = RecordingSettings.load(androidx.preference.PreferenceManager.getDefaultSharedPreferences(this));
+            // starting waits for the render thread: not on the UI thread
+            new Thread(() -> {
+                boolean ok = recorder.start(settings);
+                runOnUiThread(() -> {
+                    if (recordingBadge != null) recordingBadge.refresh();
+                    if (!ok) {
+                        showToast(this, "Could not start recording");
+                    } else if (recorder.hasAudio()) {
+                        showToast(this, "Recording started");
+                    } else if (recorder.getAudioError().isEmpty()) {
+                        showToast(this, "Recording started (sound is off in Orion settings)");
+                    } else if (!isFinishing() && !isDestroyed()) {
+                        new androidx.appcompat.app.AlertDialog.Builder(this)
+                            .setTitle("Recording started (no sound)")
+                            .setMessage("audioDriver=" + audioDriver + "\n" + recorder.getAudioError())
+                            .setPositiveButton("OK", null)
+                            .show();
+                    }
+                });
+            }, "GameRecorder-start").start();
+        }
+    }
 
+    @Override
+    public boolean getRecordingPaused() {
+        return gameRecorder != null && gameRecorder.isPaused();
+    }
+
+    @Override
+    public long getRecordingElapsedMs() {
+        return gameRecorder != null ? gameRecorder.getElapsedMs() : 0L;
+    }
+
+    @Override
+    public void toggleRecordingPause() {
+        if (gameRecorder == null || !gameRecorder.isRecording()) return;
+        gameRecorder.setPaused(!gameRecorder.isPaused());
+        if (recordingBadge != null) recordingBadge.refresh();
+    }
+
+    @Override
+    public void takeScreenshot() {
+        if (xServerView == null) return;
+        // waits for the render thread: not on the UI thread
+        new Thread(() -> {
+            boolean ok = Screenshot.save(this, xServerView);
+            runOnUiThread(() -> showToast(this, ok ? "Screenshot saved to Pictures/Orion" : "Could not take a screenshot"));
+        }, "Screenshot").start();
+    }
 
     @Override
     public void onPictureInPictureModeChanged(boolean inPictureInPicture, Configuration newConfig) {
         super.onPictureInPictureModeChanged(inPictureInPicture, newConfig);
         layer.getHud().setAlpha(inPictureInPicture ? 0f : 1f);
+        if (recordingBadge != null) recordingBadge.setSuppressed(inPictureInPicture);
         // the touch buttons keep their full-screen places, so in the small window they are not drawn
         if (inputControlsView != null) inputControlsView.setAlpha(inPictureInPicture ? 0f : 1f);
     }
@@ -2027,6 +2064,8 @@ public class XServerDisplayActivity extends AppCompatActivity implements GameSes
 
         rootView.addView(layer.getHud());
         layer.startHud();
+        recordingBadge = new RecordingBadge(this, this);
+        rootView.addView(recordingBadge, new FrameLayout.LayoutParams(android.view.ViewGroup.LayoutParams.WRAP_CONTENT, android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
 
         // a game without a choice of its own has its container's
         String ownStretch = shortcut != null ? shortcut.getExtra("fullscreenStretched") : "";

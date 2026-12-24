@@ -281,6 +281,12 @@ public class XServerView extends SurfaceView implements SurfaceHolder.Callback, 
     /** In-game recording (GameRecorder): the input surface of a video encoder; both wait for the render thread, so call them off the UI thread. */
     public native boolean nativeStartRecording(android.view.Surface surface, int fps);
     public native void nativeStopRecording();
+    /** Recording: stops taking frames (true) or goes on (false). */
+    public native void nativeSetRecordingPaused(boolean paused);
+    /** Recording: a picture drawn over the video (the performance display) at x, y on the screen, RGBA rows from the top; null for none. */
+    public native void nativeSetRecordingOverlay(java.nio.ByteBuffer pixels, int width, int height, int x, int y);
+    /** A still of the game: RGBA rows from the top, size written to {width, height}; null when it failed. Waits for the render thread. */
+    public native byte[] nativeScreenshot(int[] size);
     public native void nativeSetFrameGen(boolean enabled, int mode, int multiplier, int target, boolean quality, int cost, boolean force);
     /** {state (0 off, 1 on but not generating, 2 generating, 3 not available), frames shown per game frame, the game's frame rate, the frame rate shown, GPU ms per generated frame}. */
     public native float[] nativeFrameGenStats();

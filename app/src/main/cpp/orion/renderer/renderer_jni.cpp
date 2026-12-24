@@ -581,6 +581,35 @@ Java_com_orion_emu_widget_XServerView_nativeStopRecording(JNIEnv *env, jobject t
     renderer.stopRecording();
 }
 
+extern "C" JNIEXPORT void JNICALL
+Java_com_orion_emu_widget_XServerView_nativeSetRecordingPaused(JNIEnv *env, jobject thiz, jboolean paused) {
+    renderer.setRecordingPaused(paused == JNI_TRUE);
+}
+
+// A picture (a direct ByteBuffer of RGBA rows from the top) drawn over the recording; null takes it away.
+extern "C" JNIEXPORT void JNICALL
+Java_com_orion_emu_widget_XServerView_nativeSetRecordingOverlay(JNIEnv *env, jobject thiz, jobject pixels, jint width, jint height, jint x, jint y) {
+    const uint8_t *data = pixels ? (const uint8_t *) env->GetDirectBufferAddress(pixels) : nullptr;
+    if (data && env->GetDirectBufferCapacity(pixels) < (jlong) width * height * 4)
+        data = nullptr;
+    renderer.setRecordingOverlay(data, width, height, x, y);
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_com_orion_emu_widget_XServerView_nativeScreenshot(JNIEnv *env, jobject thiz, jintArray size) {
+    std::vector<uint8_t> pixels;
+    int w = 0, h = 0;
+    if (!renderer.screenshot(pixels, w, h))
+        return nullptr;
+    jbyteArray out = env->NewByteArray((jsize) pixels.size());
+    if (!out)
+        return nullptr;
+    env->SetByteArrayRegion(out, 0, (jsize) pixels.size(), (const jbyte *) pixels.data());
+    const jint dims[2] = {w, h};
+    env->SetIntArrayRegion(size, 0, 2, dims);
+    return out;
+}
+
 // Frame generation: on or off, how many frames to show per game frame, and which engine. Safe from any thread.
 extern "C" JNIEXPORT void JNICALL
 Java_com_orion_emu_widget_XServerView_nativeSetFrameGen(JNIEnv *env, jobject thiz, jboolean enabled, jint mode, jint multiplier, jint target, jboolean quality, jint cost, jboolean force) {
